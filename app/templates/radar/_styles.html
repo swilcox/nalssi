@@ -66,6 +66,25 @@
         height: 100%;
         pointer-events: none;
     }
+    /* Warning polygons. Hidden until the viewer's current frame falls inside
+       the alert's time span. Fill stays faint so the radar underneath reads;
+       the stroke carries the color. */
+    .radar-alert { display: none; }
+    .radar-alert.is-active { display: inline; }
+    .radar-alert path {
+        fill-rule: evenodd;
+        fill: currentColor;
+        fill-opacity: 0.1;
+        stroke: currentColor;
+        stroke-width: 2px;
+        stroke-linejoin: round;
+        vector-effect: non-scaling-stroke;
+    }
+    .radar-alert-extreme { color: #d633d6; }
+    .radar-alert-severe { color: #e0322f; }
+    .radar-alert-moderate { color: #e8901a; }
+    .radar-alert-minor { color: #d9b62a; }
+    .radar-alert-unknown { color: #7a8c91; }
     .radar-ring {
         fill: none;
         stroke: var(--text-strong);

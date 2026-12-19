@@ -17,6 +17,15 @@
          alt="" aria-hidden="true">
     {% endfor %}
     <svg class="radar-overlay" viewBox="0 0 100 100" aria-hidden="true">
+        {# Warning polygons sit under the rings and marker. Each is revealed
+           only on frames inside its effective..expires span (see show()). #}
+        {% for overlay in loc.alert_overlays %}
+        <g class="radar-alert radar-alert-{{ overlay.severity }}"
+           data-effective="{{ overlay.effective }}" data-expires="{{ overlay.expires }}">
+            <title>{{ overlay.event }}</title>
+            {% for d in overlay.paths %}<path d="{{ d }}"/>{% endfor %}
+        </g>
+        {% endfor %}
         {% for ring in loc.rings %}
         <circle class="radar-ring" cx="50" cy="50" r="{{ ring.radius | round(3) }}"/>
         <text class="radar-ring-label" x="50" y="{{ (50 - ring.radius) | round(3) }}" dy="-0.8">
@@ -43,6 +52,15 @@
     var frames = Array.prototype.slice.call(stage.querySelectorAll(".radar-frame"));
     if (!frames.length) return;
 
+    var overlays = Array.prototype.slice.call(stage.querySelectorAll(".radar-alert"))
+        .map(function (el) {
+            return {
+                el: el,
+                from: Date.parse(el.dataset.effective),
+                until: Date.parse(el.dataset.expires)
+            };
+        });
+
     var playBtn = document.querySelector(".radar-play");
     var slider = document.querySelector(".radar-slider");
     var label = document.querySelector(".radar-time");
@@ -56,6 +74,10 @@
         slider.value = index;
         var iso = frames[index].dataset.timestamp;
         var d = new Date(iso);
+        var t = d.getTime();
+        overlays.forEach(function (o) {
+            o.el.classList.toggle("is-active", t >= o.from && t < o.until);
+        });
         label.textContent = isNaN(d) ? iso : d.toLocaleTimeString([], {
             hour: "numeric", minute: "2-digit"
         });

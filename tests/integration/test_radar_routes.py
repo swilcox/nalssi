@@ -2,6 +2,8 @@
 Integration tests for the radar page and image-serving routes.
 """
 
+import json
+import re
 import uuid
 from datetime import UTC, datetime, timedelta
 
@@ -575,3 +577,127 @@ class TestPathSafety:
         with pytest.raises(HTTPException) as exc:
             radar_routes._safe_file(link)
         assert exc.value.status_code == 404
+
+
+@pytest.mark.integration
+class TestAlertOverlays:
+    """Warning polygons are drawn on the detail loop, timed to the frames."""
+
+    @pytest.fixture
+    def add_alert(self, radar_location):
+        from app.models.alert import Alert
+
+        created = []
+
+        def _add(geometry, **overrides):
+            db = SessionLocal()
+            now = datetime.now(UTC)
+            fields = {
+                "location_id": radar_location["id"],
+                "alert_id": f"urn:test:{uuid.uuid4().hex}",
+                "source_api": "noaa",
+                "event": "Tornado Warning",
+                "headline": "Tornado Warning for Hennepin County",
+                "severity": "Extreme",
+                "urgency": "Immediate",
+                "effective": now - timedelta(minutes=20),
+                "expires": now + timedelta(minutes=20),
+                "geometry": json.dumps(geometry) if geometry else None,
+            }
+            fields.update(overrides)
+            alert = Alert(**fields)
+            db.add(alert)
+            db.commit()
+            created.append(alert.id)
+            db.close()
+
+        yield _add
+
+        db = SessionLocal()
+        db.query(Alert).filter(Alert.id.in_(created)).delete()
+        db.commit()
+        db.close()
+
+    @staticmethod
+    def _polygon_around(lat, lon, d=0.1):
+        return {
+            "type": "Polygon",
+            "coordinates": [
+                [
+                    [lon - d, lat - d],
+                    [lon + d, lat - d],
+                    [lon + d, lat + d],
+                    [lon - d, lat + d],
+                    [lon - d, lat - d],
+                ]
+            ],
+        }
+
+    def test_warning_polygon_is_drawn(self, client, radar_location, add_alert):
+        add_alert(self._polygon_around(44.98, -93.27))
+        html = client.get(f"/radar/{radar_location['slug']}").text
+        assert 'class="radar-alert radar-alert-extreme"' in html
+        assert "data-effective=" in html and "data-expires=" in html
+        assert "<title>Tornado Warning" in html
+        assert re.search(r'<path d="M[\d.]+,[\d.]+ L', html)
+
+    def test_zone_alert_without_geometry_draws_nothing(
+        self, client, radar_location, add_alert
+    ):
+        add_alert(None, event="Winter Storm Watch", severity="Moderate")
+        html = client.get(f"/radar/{radar_location['slug']}").text
+        assert '<g class="radar-alert ' not in html
+
+    def test_long_expired_warning_draws_nothing(
+        self, client, radar_location, add_alert
+    ):
+        now = datetime.now(UTC)
+        add_alert(
+            self._polygon_around(44.98, -93.27),
+            effective=now - timedelta(hours=6),
+            expires=now - timedelta(hours=5),
+        )
+        html = client.get(f"/radar/{radar_location['slug']}").text
+        assert '<g class="radar-alert ' not in html
+
+    def test_other_locations_alerts_are_not_drawn(
+        self, client, radar_location, radar_storage, add_alert
+    ):
+        """Alerts belong to a location; a neighbour's warning isn't ours."""
+        from app.models.alert import Alert
+
+        db = SessionLocal()
+        other = Location(
+            name="Elsewhere",
+            slug=f"elsewhere-{uuid.uuid4().hex[:8]}",
+            latitude=44.98,
+            longitude=-93.27,
+            country_code="US",
+            enabled=True,
+        )
+        db.add(other)
+        db.commit()
+        now = datetime.now(UTC)
+        db.add(
+            Alert(
+                location_id=other.id,
+                alert_id="urn:test:other",
+                source_api="noaa",
+                event="Flash Flood Warning",
+                headline="x",
+                severity="Severe",
+                urgency="Immediate",
+                effective=now - timedelta(minutes=5),
+                expires=now + timedelta(minutes=30),
+                geometry=json.dumps(self._polygon_around(44.98, -93.27)),
+            )
+        )
+        db.commit()
+        try:
+            html = client.get(f"/radar/{radar_location['slug']}").text
+            assert "Flash Flood Warning" not in html
+        finally:
+            db.query(Alert).filter(Alert.location_id == other.id).delete()
+            db.query(Location).filter(Location.id == other.id).delete()
+            db.commit()
+            db.close()
