@@ -342,7 +342,9 @@ class TestAlertGeometry:
     }
 
     def _feature(self, noaa_responses, geometry):
-        feature = json.loads(json.dumps(noaa_responses["alerts_response"]["features"][0]))
+        feature = json.loads(
+            json.dumps(noaa_responses["alerts_response"]["features"][0])
+        )
         feature["geometry"] = geometry
         return feature
 
