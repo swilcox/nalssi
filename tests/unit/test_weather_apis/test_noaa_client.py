@@ -328,3 +328,33 @@ def test_noaa_client_str_representation(noaa_client):
     """Test string representation of NOAA client."""
     str_repr = str(noaa_client)
     assert "NOAA" in str_repr or "noaa" in str_repr
+
+
+@pytest.mark.unit
+class TestAlertGeometry:
+    """Storm-based warnings carry their polygon in the feature's geometry."""
+
+    POLYGON = {
+        "type": "Polygon",
+        "coordinates": [
+            [[-93.4, 44.9], [-93.1, 44.9], [-93.1, 45.1], [-93.4, 45.1], [-93.4, 44.9]]
+        ],
+    }
+
+    def _feature(self, noaa_responses, geometry):
+        feature = json.loads(json.dumps(noaa_responses["alerts_response"]["features"][0]))
+        feature["geometry"] = geometry
+        return feature
+
+    def test_polygon_is_kept(self, noaa_client, noaa_responses):
+        alert = noaa_client._parse_alert(self._feature(noaa_responses, self.POLYGON))
+        assert alert.geometry == self.POLYGON
+
+    def test_zone_based_alert_has_no_geometry(self, noaa_client, noaa_responses):
+        alert = noaa_client._parse_alert(self._feature(noaa_responses, None))
+        assert alert.geometry is None
+
+    def test_missing_geometry_key_is_none(self, noaa_client, noaa_responses):
+        feature = noaa_responses["alerts_response"]["features"][0]
+        assert "geometry" not in feature
+        assert noaa_client._parse_alert(feature).geometry is None

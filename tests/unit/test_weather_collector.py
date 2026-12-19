@@ -2,6 +2,7 @@
 Tests for weather collector service.
 """
 
+import json
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, patch
 
@@ -639,3 +640,71 @@ async def test_failed_alert_fetch_does_not_soft_expire(db_session):
     assert dist_item is not None
     _loc, _wd, alerts_for_dist, _precip = dist_item
     assert alerts_for_dist is None
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_alert_geometry_is_stored_and_updated(db_session):
+    """The warning polygon is persisted as GeoJSON and follows upstream changes."""
+    location = Location(
+        name="Polygon Location",
+        latitude=44.98,
+        longitude=-93.27,
+        country_code="US",
+        enabled=True,
+    )
+    db_session.add(location)
+    db_session.commit()
+    db_session.refresh(location)
+
+    now = datetime.now(UTC)
+    original = {
+        "type": "Polygon",
+        "coordinates": [[[-93.4, 44.9], [-93.1, 44.9], [-93.1, 45.1], [-93.4, 44.9]]],
+    }
+    revised = {
+        "type": "Polygon",
+        "coordinates": [[[-93.2, 44.9], [-92.9, 44.9], [-92.9, 45.1], [-93.2, 44.9]]],
+    }
+
+    def warning(geometry):
+        return WeatherAlert(
+            alert_id="urn:oid:2.49.0.1.840.0.poly",
+            event="Severe Thunderstorm Warning",
+            headline="Severe Thunderstorm Warning",
+            description="",
+            severity="Severe",
+            urgency="Immediate",
+            effective=now,
+            expires=now + timedelta(minutes=45),
+            areas=["Hennepin"],
+            geometry=geometry,
+        )
+
+    collector = WeatherCollector()
+    collector.noaa_client.get_current_weather = AsyncMock(
+        return_value=APIWeatherData(
+            temperature=20.0,
+            temperature_fahrenheit=68.0,
+            timestamp=now,
+            condition_text="Sunny",
+        )
+    )
+
+    collector.noaa_client.get_alerts = AsyncMock(return_value=[warning(original)])
+    await collector._collect_for_location(db_session, location)
+    db_session.commit()
+    alert = db_session.query(Alert).filter(Alert.location_id == location.id).one()
+    assert json.loads(alert.geometry) == original
+
+    collector.noaa_client.get_alerts = AsyncMock(return_value=[warning(revised)])
+    await collector._collect_for_location(db_session, location)
+    db_session.commit()
+    db_session.refresh(alert)
+    assert json.loads(alert.geometry) == revised
+
+    collector.noaa_client.get_alerts = AsyncMock(return_value=[warning(None)])
+    await collector._collect_for_location(db_session, location)
+    db_session.commit()
+    db_session.refresh(alert)
+    assert alert.geometry is None

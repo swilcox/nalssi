@@ -274,6 +274,7 @@ class NOAAWeatherClient(BaseWeatherClient):
             onset=onset,
             ends=ends,
             areas=areas,
+            geometry=feature.get("geometry") or None,
         )
 
     async def get_forecast(

@@ -249,6 +249,9 @@ class WeatherCollector:
                     existing.onset = alert.onset
                     existing.ends = alert.ends
                     existing.areas = json.dumps(alert.areas) if alert.areas else None
+                    existing.geometry = (
+                        json.dumps(alert.geometry) if alert.geometry else None
+                    )
                     existing.description = alert.description
                     existing.instruction = alert.instruction
                     existing.fetched_at = datetime.now(UTC)
@@ -292,6 +295,9 @@ class WeatherCollector:
                         onset=alert.onset,
                         ends=alert.ends,
                         areas=(json.dumps(alert.areas) if alert.areas else None),
+                        geometry=(
+                            json.dumps(alert.geometry) if alert.geometry else None
+                        ),
                         description=alert.description,
                         instruction=alert.instruction,
                     )

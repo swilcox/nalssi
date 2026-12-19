@@ -52,6 +52,10 @@ class WeatherAlert:
     message_type: str | None = None  # Alert, Update, Cancel
     onset: datetime | None = None  # Expected onset of the event
     ends: datetime | None = None  # Expected end of the event
+    # GeoJSON geometry of the warned area. NOAA sets it for storm-based
+    # warnings (tornado, severe thunderstorm, flash flood); zone-based
+    # alerts leave it null and list affected zones instead.
+    geometry: dict | None = None
 
 
 @dataclass
