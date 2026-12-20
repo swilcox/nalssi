@@ -8,6 +8,7 @@ from app.models.forecast import Forecast
 from app.models.location import Location
 from app.models.radar_frame import RadarFrame
 from app.models.weather import WeatherData
+from app.models.zone_shape import ZoneShape
 
 __all__ = [
     "Location",
@@ -16,4 +17,5 @@ __all__ = [
     "Forecast",
     "OutputBackendConfig",
     "RadarFrame",
+    "ZoneShape",
 ]

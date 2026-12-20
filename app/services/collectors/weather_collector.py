@@ -7,7 +7,7 @@ Periodically fetches weather data for all enabled locations and stores in databa
 import asyncio
 import json
 from collections.abc import Coroutine
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, TypeVar
 
 import structlog
@@ -19,6 +19,7 @@ from app.models.alert import Alert
 from app.models.forecast import Forecast
 from app.models.location import Location
 from app.models.weather import WeatherData
+from app.models.zone_shape import ZoneShape
 from app.services.broadcast import manager as broadcast_manager
 from app.services.imagery.radar import get_radar_client, source_for
 from app.services.outputs.manager import OutputManager
@@ -29,6 +30,12 @@ from app.services.weather_apis.openweather import OpenWeatherClient
 logger = structlog.get_logger()
 
 T = TypeVar("T")
+
+# NWS serves zone shapes with roughly a week of cache lifetime; refreshing on
+# the same schedule picks up boundary changes without refetching every cycle.
+ZONE_SHAPE_MAX_AGE = timedelta(days=7)
+# Politeness cap on concurrent zone fetches. A single advisory can name ~50.
+ZONE_FETCH_CONCURRENCY = 4
 
 
 def _run_coro_sync(coro: Coroutine[Any, Any, T]) -> T:
@@ -252,6 +259,11 @@ class WeatherCollector:
                     existing.geometry = (
                         json.dumps(alert.geometry) if alert.geometry else None
                     )
+                    existing.affected_zones = (
+                        json.dumps(alert.affected_zones)
+                        if alert.affected_zones
+                        else None
+                    )
                     existing.description = alert.description
                     existing.instruction = alert.instruction
                     existing.fetched_at = datetime.now(UTC)
@@ -297,6 +309,11 @@ class WeatherCollector:
                         areas=(json.dumps(alert.areas) if alert.areas else None),
                         geometry=(
                             json.dumps(alert.geometry) if alert.geometry else None
+                        ),
+                        affected_zones=(
+                            json.dumps(alert.affected_zones)
+                            if alert.affected_zones
+                            else None
                         ),
                         description=alert.description,
                         instruction=alert.instruction,
@@ -355,6 +372,9 @@ class WeatherCollector:
             # Don't fail the whole collection if alerts fail. alerts_for_distribution
             # stays None so backends preserve their existing alert state.
 
+        if alerts_for_distribution and client is self.noaa_client:
+            await self._refresh_zone_shapes(db, alerts_for_distribution)
+
         logger.info(
             "Weather data stored",
             location_name=location.name,
@@ -370,6 +390,76 @@ class WeatherCollector:
         # interpret that as "leave existing alert state alone". precipitation is
         # None on the same principle when radar can't answer.
         return (location, weather_data, alerts_for_distribution, precipitation)
+
+    async def _refresh_zone_shapes(self, db: Session, alerts: list) -> None:
+        """
+        Fetch boundaries for the zones of alerts that have no polygon.
+
+        Only the radar viewer draws zone outlines, so nothing is fetched while
+        radar is disabled. Zones already cached and fresh are skipped; each
+        remaining one is fetched independently, and a failure leaves that zone
+        as it was (a stale shape stays usable) without affecting the others
+        or the alerts themselves.
+        """
+        if not settings.RADAR_ENABLED:
+            return
+
+        wanted = {
+            key
+            for alert in alerts
+            if not alert.geometry
+            for key in alert.affected_zones
+        }
+        if not wanted:
+            return
+
+        cutoff = datetime.now(UTC) - ZONE_SHAPE_MAX_AGE
+        cached = {
+            shape.zone_key: shape
+            for shape in db.query(ZoneShape)
+            .filter(ZoneShape.zone_key.in_(wanted))
+            .all()
+        }
+        due = sorted(
+            key
+            for key in wanted
+            if key not in cached or cached[key].fetched_at_utc < cutoff
+        )
+        if not due:
+            return
+
+        semaphore = asyncio.Semaphore(ZONE_FETCH_CONCURRENCY)
+
+        async def fetch(key: str) -> dict | None:
+            async with semaphore:
+                geometry: dict | None = await self.noaa_client.get_zone_geometry(key)
+                return geometry
+
+        results = await asyncio.gather(
+            *(fetch(key) for key in due), return_exceptions=True
+        )
+
+        now = datetime.now(UTC)
+        fetched = 0
+        for key, result in zip(due, results, strict=True):
+            if isinstance(result, BaseException):
+                logger.warning(
+                    "Zone shape fetch failed", zone_key=key, error=str(result)
+                )
+                continue
+            geometry = json.dumps(result) if result else None
+            shape = cached.get(key)
+            if shape is None:
+                db.add(ZoneShape(zone_key=key, geometry=geometry, fetched_at=now))
+            else:
+                shape.geometry = geometry
+                shape.fetched_at = now
+            fetched += 1
+
+        # Flush so a later location in this cycle sharing a zone sees it as
+        # cached (the session doesn't autoflush).
+        db.flush()
+        logger.info("Zone shapes refreshed", requested=len(due), fetched=fetched)
 
     async def _get_precipitation(self, location: Location) -> bool | None:
         """

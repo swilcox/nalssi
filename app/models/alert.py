@@ -112,6 +112,11 @@ class Alert(Base):
         nullable=True,
         comment="GeoJSON of the warned area; null for zone-based alerts",
     )
+    affected_zones: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+        comment='JSON array of NWS zone keys, e.g. ["forecast/MNZ060"]',
+    )
 
     # Alert content
     description: Mapped[str | None] = mapped_column(Text, nullable=True)

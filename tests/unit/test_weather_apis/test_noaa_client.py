@@ -360,3 +360,87 @@ class TestAlertGeometry:
         feature = noaa_responses["alerts_response"]["features"][0]
         assert "geometry" not in feature
         assert noaa_client._parse_alert(feature).geometry is None
+
+
+@pytest.mark.unit
+class TestAffectedZones:
+    """Zone-based alerts name their area through affectedZones URLs."""
+
+    def _feature(self, noaa_responses, zones):
+        feature = json.loads(
+            json.dumps(noaa_responses["alerts_response"]["features"][0])
+        )
+        feature["properties"]["affectedZones"] = zones
+        return feature
+
+    def test_zone_urls_become_type_and_id_keys(self, noaa_client, noaa_responses):
+        feature = self._feature(
+            noaa_responses,
+            [
+                "https://api.weather.gov/zones/forecast/MNZ060",
+                "https://api.weather.gov/zones/county/MNC053",
+                "https://api.weather.gov/zones/fire/MNZ060",
+                "https://api.weather.gov/zones/forecast/PZZ530",
+            ],
+        )
+        assert noaa_client._parse_alert(feature).affected_zones == [
+            "forecast/MNZ060",
+            "county/MNC053",
+            "fire/MNZ060",
+            "forecast/PZZ530",
+        ]
+
+    def test_malformed_zone_urls_are_dropped(self, noaa_client, noaa_responses):
+        """Keys end up in a request path, so only the documented shape passes."""
+        feature = self._feature(
+            noaa_responses,
+            [
+                "https://api.weather.gov/zones/forecast/../../alerts",
+                "https://api.weather.gov/zones/forecast/MNZ060?x=1",
+                "https://example.com/not-a-zone",
+                None,
+                "https://api.weather.gov/zones/county/MNC053",
+            ],
+        )
+        assert noaa_client._parse_alert(feature).affected_zones == ["county/MNC053"]
+
+    def test_missing_affected_zones_is_empty(self, noaa_client, noaa_responses):
+        feature = noaa_responses["alerts_response"]["features"][0]
+        assert noaa_client._parse_alert(feature).affected_zones == []
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+class TestGetZoneGeometry:
+    URL = "https://api.weather.gov/zones/forecast/MNZ060"
+    POLYGON = {
+        "type": "Polygon",
+        "coordinates": [[[-93.5, 44.8], [-93.0, 44.8], [-93.0, 45.2], [-93.5, 44.8]]],
+    }
+
+    async def test_returns_the_zone_geometry(self, noaa_client, respx_mock):
+        respx_mock.get(self.URL).mock(
+            return_value=httpx.Response(
+                200, json={"type": "Feature", "geometry": self.POLYGON}
+            )
+        )
+        assert await noaa_client.get_zone_geometry("forecast/MNZ060") == self.POLYGON
+
+    async def test_zone_without_geometry_is_none(self, noaa_client, respx_mock):
+        respx_mock.get(self.URL).mock(
+            return_value=httpx.Response(200, json={"geometry": None})
+        )
+        assert await noaa_client.get_zone_geometry("forecast/MNZ060") is None
+
+    async def test_unknown_zone_is_none(self, noaa_client, respx_mock):
+        respx_mock.get(self.URL).mock(return_value=httpx.Response(404))
+        assert await noaa_client.get_zone_geometry("forecast/MNZ060") is None
+
+    async def test_server_error_raises(self, noaa_client, respx_mock):
+        respx_mock.get(self.URL).mock(return_value=httpx.Response(503))
+        with pytest.raises(httpx.HTTPStatusError):
+            await noaa_client.get_zone_geometry("forecast/MNZ060")
+
+    async def test_rejects_a_malformed_key(self, noaa_client):
+        with pytest.raises(ValueError):
+            await noaa_client.get_zone_geometry("forecast/../../alerts")
