@@ -3,7 +3,7 @@ Base class for weather API clients.
 """
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 
 
@@ -52,6 +52,13 @@ class WeatherAlert:
     message_type: str | None = None  # Alert, Update, Cancel
     onset: datetime | None = None  # Expected onset of the event
     ends: datetime | None = None  # Expected end of the event
+    # GeoJSON geometry of the warned area. NOAA sets it for storm-based
+    # warnings (tornado, severe thunderstorm, flash flood); zone-based
+    # alerts leave it null and list affected zones instead.
+    geometry: dict | None = None
+    # NWS zones the alert covers, as "type/ID" keys (e.g. "forecast/MNZ060").
+    # The radar viewer outlines these when an alert has no geometry of its own.
+    affected_zones: list[str] = field(default_factory=list)
 
 
 @dataclass

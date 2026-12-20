@@ -16,6 +16,7 @@ from app.models import (  # noqa: F401
     OutputBackendConfig,
     RadarFrame,
     WeatherData,
+    ZoneShape,
 )
 
 # this is the Alembic Config object, which provides

@@ -2,6 +2,7 @@
 Tests for weather collector service.
 """
 
+import json
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, patch
 
@@ -10,6 +11,7 @@ import pytest
 from app.models.alert import Alert
 from app.models.location import Location
 from app.models.weather import WeatherData
+from app.models.zone_shape import ZoneShape
 from app.services.collectors.weather_collector import WeatherCollector, get_collector
 from app.services.weather_apis.base import WeatherAlert
 from app.services.weather_apis.base import WeatherData as APIWeatherData
@@ -639,3 +641,280 @@ async def test_failed_alert_fetch_does_not_soft_expire(db_session):
     assert dist_item is not None
     _loc, _wd, alerts_for_dist, _precip = dist_item
     assert alerts_for_dist is None
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_alert_geometry_is_stored_and_updated(db_session):
+    """The warning polygon is persisted as GeoJSON and follows upstream changes."""
+    location = Location(
+        name="Polygon Location",
+        latitude=44.98,
+        longitude=-93.27,
+        country_code="US",
+        enabled=True,
+    )
+    db_session.add(location)
+    db_session.commit()
+    db_session.refresh(location)
+
+    now = datetime.now(UTC)
+    original = {
+        "type": "Polygon",
+        "coordinates": [[[-93.4, 44.9], [-93.1, 44.9], [-93.1, 45.1], [-93.4, 44.9]]],
+    }
+    revised = {
+        "type": "Polygon",
+        "coordinates": [[[-93.2, 44.9], [-92.9, 44.9], [-92.9, 45.1], [-93.2, 44.9]]],
+    }
+
+    def warning(geometry):
+        return WeatherAlert(
+            alert_id="urn:oid:2.49.0.1.840.0.poly",
+            event="Severe Thunderstorm Warning",
+            headline="Severe Thunderstorm Warning",
+            description="",
+            severity="Severe",
+            urgency="Immediate",
+            effective=now,
+            expires=now + timedelta(minutes=45),
+            areas=["Hennepin"],
+            geometry=geometry,
+        )
+
+    collector = WeatherCollector()
+    collector.noaa_client.get_current_weather = AsyncMock(
+        return_value=APIWeatherData(
+            temperature=20.0,
+            temperature_fahrenheit=68.0,
+            timestamp=now,
+            condition_text="Sunny",
+        )
+    )
+
+    collector.noaa_client.get_alerts = AsyncMock(return_value=[warning(original)])
+    await collector._collect_for_location(db_session, location)
+    db_session.commit()
+    alert = db_session.query(Alert).filter(Alert.location_id == location.id).one()
+    assert json.loads(alert.geometry) == original
+
+    collector.noaa_client.get_alerts = AsyncMock(return_value=[warning(revised)])
+    await collector._collect_for_location(db_session, location)
+    db_session.commit()
+    db_session.refresh(alert)
+    assert json.loads(alert.geometry) == revised
+
+    collector.noaa_client.get_alerts = AsyncMock(return_value=[warning(None)])
+    await collector._collect_for_location(db_session, location)
+    db_session.commit()
+    db_session.refresh(alert)
+    assert alert.geometry is None
+
+
+def _zone_alert(now, alert_id="urn:oid:zone", zones=None, geometry=None):
+    return WeatherAlert(
+        alert_id=alert_id,
+        event="Winter Storm Warning",
+        headline="Winter Storm Warning",
+        description="",
+        severity="Moderate",
+        urgency="Expected",
+        effective=now,
+        expires=now + timedelta(hours=12),
+        areas=["Hennepin"],
+        geometry=geometry,
+        affected_zones=zones if zones is not None else ["forecast/MNZ060"],
+    )
+
+
+ZONE_POLYGON = {
+    "type": "Polygon",
+    "coordinates": [[[-93.5, 44.8], [-93.0, 44.8], [-93.0, 45.2], [-93.5, 44.8]]],
+}
+
+
+@pytest.mark.unit
+class TestZoneShapes:
+    """Zone outlines are fetched for geometry-less alerts and cached by zone."""
+
+    @pytest.fixture
+    def location(self, db_session):
+        location = Location(
+            name="Zone Location",
+            latitude=44.98,
+            longitude=-93.27,
+            country_code="US",
+            enabled=True,
+        )
+        db_session.add(location)
+        db_session.commit()
+        db_session.refresh(location)
+        return location
+
+    @pytest.fixture
+    def collector(self):
+        collector = WeatherCollector()
+        collector.noaa_client.get_current_weather = AsyncMock(
+            return_value=APIWeatherData(
+                temperature=0.0,
+                temperature_fahrenheit=32.0,
+                timestamp=datetime.now(UTC),
+                condition_text="Snow",
+            )
+        )
+        collector.noaa_client.get_zone_geometry = AsyncMock(return_value=ZONE_POLYGON)
+        # Radar is switched on for these tests; keep its precip lookup offline.
+        collector._get_precipitation = AsyncMock(return_value=None)
+        return collector
+
+    @staticmethod
+    def _radar(enabled=True):
+        from types import SimpleNamespace
+
+        from app.services.collectors import weather_collector as wc
+
+        return patch.object(wc, "settings", SimpleNamespace(RADAR_ENABLED=enabled))
+
+    async def _collect(self, collector, db_session, location, alerts):
+        collector.noaa_client.get_alerts = AsyncMock(return_value=alerts)
+        with self._radar():
+            await collector._collect_for_location(db_session, location)
+        db_session.commit()
+
+    @pytest.mark.asyncio
+    async def test_affected_zones_are_stored(self, db_session, location, collector):
+        now = datetime.now(UTC)
+        await self._collect(collector, db_session, location, [_zone_alert(now)])
+        alert = db_session.query(Alert).filter(Alert.location_id == location.id).one()
+        assert json.loads(alert.affected_zones) == ["forecast/MNZ060"]
+
+        await self._collect(
+            collector,
+            db_session,
+            location,
+            [_zone_alert(now, zones=["forecast/MNZ060", "forecast/MNZ061"])],
+        )
+        db_session.refresh(alert)
+        assert json.loads(alert.affected_zones) == [
+            "forecast/MNZ060",
+            "forecast/MNZ061",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_missing_zone_shape_is_fetched_and_cached(
+        self, db_session, location, collector
+    ):
+        now = datetime.now(UTC)
+        await self._collect(collector, db_session, location, [_zone_alert(now)])
+
+        shape = db_session.get(ZoneShape, "forecast/MNZ060")
+        assert json.loads(shape.geometry) == ZONE_POLYGON
+        collector.noaa_client.get_zone_geometry.assert_awaited_once_with(
+            "forecast/MNZ060"
+        )
+
+    @pytest.mark.asyncio
+    async def test_fresh_cached_shape_is_not_refetched(
+        self, db_session, location, collector
+    ):
+        now = datetime.now(UTC)
+        await self._collect(collector, db_session, location, [_zone_alert(now)])
+        await self._collect(collector, db_session, location, [_zone_alert(now)])
+        assert collector.noaa_client.get_zone_geometry.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_stale_cached_shape_is_refetched(
+        self, db_session, location, collector
+    ):
+        db_session.add(
+            ZoneShape(
+                zone_key="forecast/MNZ060",
+                geometry=None,
+                fetched_at=datetime.now(UTC) - timedelta(days=30),
+            )
+        )
+        db_session.commit()
+
+        await self._collect(
+            collector, db_session, location, [_zone_alert(datetime.now(UTC))]
+        )
+        shape = db_session.get(ZoneShape, "forecast/MNZ060")
+        assert json.loads(shape.geometry) == ZONE_POLYGON
+
+    @pytest.mark.asyncio
+    async def test_alert_with_its_own_polygon_needs_no_zones(
+        self, db_session, location, collector
+    ):
+        now = datetime.now(UTC)
+        await self._collect(
+            collector, db_session, location, [_zone_alert(now, geometry=ZONE_POLYGON)]
+        )
+        collector.noaa_client.get_zone_geometry.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_zone_shared_by_two_alerts_is_fetched_once(
+        self, db_session, location, collector
+    ):
+        now = datetime.now(UTC)
+        await self._collect(
+            collector,
+            db_session,
+            location,
+            [_zone_alert(now, "urn:a"), _zone_alert(now, "urn:b")],
+        )
+        assert collector.noaa_client.get_zone_geometry.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_one_failing_zone_does_not_block_the_rest(
+        self, db_session, location, collector
+    ):
+        async def flaky(key):
+            if key == "forecast/MNZ061":
+                raise RuntimeError("upstream down")
+            return ZONE_POLYGON
+
+        collector.noaa_client.get_zone_geometry = AsyncMock(side_effect=flaky)
+        now = datetime.now(UTC)
+        await self._collect(
+            collector,
+            db_session,
+            location,
+            [_zone_alert(now, zones=["forecast/MNZ060", "forecast/MNZ061"])],
+        )
+        assert db_session.get(ZoneShape, "forecast/MNZ060") is not None
+        assert db_session.get(ZoneShape, "forecast/MNZ061") is None
+        # The alert itself is unaffected by the zone failure.
+        assert db_session.query(Alert).filter(Alert.location_id == location.id).count()
+
+    @pytest.mark.asyncio
+    async def test_failed_refetch_keeps_the_stale_shape(
+        self, db_session, location, collector
+    ):
+        old = datetime.now(UTC) - timedelta(days=30)
+        db_session.add(
+            ZoneShape(
+                zone_key="forecast/MNZ060",
+                geometry=json.dumps(ZONE_POLYGON),
+                fetched_at=old,
+            )
+        )
+        db_session.commit()
+        collector.noaa_client.get_zone_geometry = AsyncMock(
+            side_effect=RuntimeError("upstream down")
+        )
+        await self._collect(
+            collector, db_session, location, [_zone_alert(datetime.now(UTC))]
+        )
+        shape = db_session.get(ZoneShape, "forecast/MNZ060")
+        assert json.loads(shape.geometry) == ZONE_POLYGON
+
+    @pytest.mark.asyncio
+    async def test_nothing_is_fetched_with_radar_disabled(
+        self, db_session, location, collector
+    ):
+        collector.noaa_client.get_alerts = AsyncMock(
+            return_value=[_zone_alert(datetime.now(UTC))]
+        )
+        with self._radar(enabled=False):
+            await collector._collect_for_location(db_session, location)
+        collector.noaa_client.get_zone_geometry.assert_not_awaited()

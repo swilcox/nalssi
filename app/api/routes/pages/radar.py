@@ -8,14 +8,18 @@ loop each — and gives the detail view room to grow.
 """
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_db
 from app.api.routes.pages import get_location_by_slug, location_slug
 from app.config import settings
+from app.models.alert import Alert
 from app.models.location import Location
 from app.models.radar_frame import RadarFrame
-from app.services.imagery.radar import BASEMAP_LAYERS, source_for
+from app.models.zone_shape import ZoneShape
+from app.services.imagery.overlays import build_alert_overlays, zone_keys
+from app.services.imagery.radar import BASEMAP_LAYERS, bbox_for, source_for
 from app.templating import templates
 
 router = APIRouter()
@@ -57,6 +61,43 @@ def _basemap_bands(slug: str) -> list[dict]:
 def _frame_url(slug: str, frame: RadarFrame) -> str:
     """Build the served URL for a stored frame."""
     return f"/radar/{slug}/frames/{frame.epoch}.png"
+
+
+def _alert_overlays(
+    db: Session, location: Location, frames: list[RadarFrame]
+) -> list[dict]:
+    """
+    Build the warning polygons to draw over a location's loop.
+
+    Only alerts that were still live at the first frame are loaded; anything
+    older can't appear on any frame. The bounding box is the same one the
+    imagery was requested with, so the polygons register with the radar.
+    Zone-based alerts bring along the cached shapes of the zones they name.
+    """
+    if not frames:
+        return []
+    start = frames[0].frame_time_utc
+    end = frames[-1].frame_time_utc
+    alerts = (
+        db.query(Alert)
+        .filter(
+            Alert.location_id == location.id,
+            or_(Alert.geometry.is_not(None), Alert.affected_zones.is_not(None)),
+            Alert.expires > start,
+        )
+        .all()
+    )
+
+    keys = {key for alert in alerts if not alert.geometry for key in zone_keys(alert)}
+    zone_shapes = {}
+    if keys:
+        zone_shapes = {
+            shape.zone_key: shape.geometry
+            for shape in db.query(ZoneShape).filter(ZoneShape.zone_key.in_(keys))
+        }
+
+    bbox = bbox_for(location.latitude, location.longitude, settings.RADAR_VIEW_SPAN_KM)
+    return build_alert_overlays(alerts, bbox, start, end, zone_shapes)
 
 
 def build_radar_summaries(db: Session) -> list[dict]:
@@ -157,6 +198,7 @@ def build_radar_detail(db: Session, slug: str) -> dict | None:
             }
             for f in frames
         ],
+        "alert_overlays": _alert_overlays(db, location, frames),
     }
 
 
