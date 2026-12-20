@@ -17,6 +17,18 @@ from app.services.weather_apis.base import (
     WeatherData,
 )
 
+# A zone key is "<type>/<ID>", e.g. "forecast/MNZ060" or "county/MNC053". Keys
+# are interpolated into request paths, so anything else is rejected outright.
+ZONE_KEY_RE = re.compile(r"^[a-z]+/[A-Z]{2}[CZ]\d{3}$")
+
+
+def zone_key_from_url(url: object) -> str | None:
+    """Turn an affectedZones URL into a zone key, or None if it isn't one."""
+    if not isinstance(url, str) or "/zones/" not in url:
+        return None
+    key = url.rsplit("/zones/", 1)[1]
+    return key if ZONE_KEY_RE.match(key) else None
+
 
 class NOAAWeatherClient(BaseWeatherClient):
     """
@@ -275,7 +287,43 @@ class NOAAWeatherClient(BaseWeatherClient):
             ends=ends,
             areas=areas,
             geometry=feature.get("geometry") or None,
+            affected_zones=[
+                key
+                for key in map(zone_key_from_url, props.get("affectedZones") or [])
+                if key
+            ],
         )
+
+    async def get_zone_geometry(self, zone_key: str) -> dict | None:
+        """
+        Fetch the boundary of an NWS zone.
+
+        Zone-based alerts (watches, advisories, most winter and heat products)
+        carry no polygon and name zones instead; this resolves one of them.
+        Shapes change rarely, so callers are expected to cache the result.
+
+        Args:
+            zone_key: "type/ID" key, e.g. "forecast/MNZ060"
+
+        Returns:
+            GeoJSON geometry, or None if the zone is unknown or has no shape.
+
+        Raises:
+            ValueError: If the key is malformed
+            httpx.HTTPStatusError: On a server error, so a transient failure
+                is not mistaken for "this zone has no shape" and cached
+        """
+        if not ZONE_KEY_RE.match(zone_key):
+            raise ValueError(f"Invalid NWS zone key: {zone_key!r}")
+
+        async with httpx.AsyncClient(timeout=self.timeout) as client:
+            response = await client.get(
+                f"{self.base_url}/zones/{zone_key}", headers=self._get_headers()
+            )
+            if response.status_code == 404:
+                return None
+            response.raise_for_status()
+            return response.json().get("geometry") or None
 
     async def get_forecast(
         self, latitude: float, longitude: float

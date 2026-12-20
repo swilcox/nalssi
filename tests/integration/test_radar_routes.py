@@ -636,15 +636,61 @@ class TestAlertOverlays:
     def test_warning_polygon_is_drawn(self, client, radar_location, add_alert):
         add_alert(self._polygon_around(44.98, -93.27))
         html = client.get(f"/radar/{radar_location['slug']}").text
-        assert 'class="radar-alert radar-alert-extreme"' in html
+        assert 'class="radar-alert radar-alert-extreme radar-alert-polygon"' in html
         assert "data-effective=" in html and "data-expires=" in html
         assert "<title>Tornado Warning" in html
         assert re.search(r'<path d="M[\d.]+,[\d.]+ L', html)
 
-    def test_zone_alert_without_geometry_draws_nothing(
+    def test_alert_without_geometry_or_zones_draws_nothing(
         self, client, radar_location, add_alert
     ):
         add_alert(None, event="Winter Storm Watch", severity="Moderate")
+        html = client.get(f"/radar/{radar_location['slug']}").text
+        assert '<g class="radar-alert ' not in html
+
+    @pytest.fixture
+    def zone_shape(self):
+        from app.models.zone_shape import ZoneShape
+
+        key = f"forecast/MNZ{uuid.uuid4().int % 1000:03d}"
+        db = SessionLocal()
+        db.add(
+            ZoneShape(
+                zone_key=key,
+                geometry=json.dumps(self._polygon_around(44.98, -93.27, 0.3)),
+                fetched_at=datetime.now(UTC),
+            )
+        )
+        db.commit()
+        db.close()
+        yield key
+        db = SessionLocal()
+        db.query(ZoneShape).filter(ZoneShape.zone_key == key).delete()
+        db.commit()
+        db.close()
+
+    def test_zone_alert_is_outlined_from_its_cached_zone(
+        self, client, radar_location, add_alert, zone_shape
+    ):
+        add_alert(
+            None,
+            event="Winter Storm Warning",
+            severity="Moderate",
+            affected_zones=json.dumps([zone_shape]),
+        )
+        html = client.get(f"/radar/{radar_location['slug']}").text
+        assert 'class="radar-alert radar-alert-moderate radar-alert-zone"' in html
+        assert "<title>Winter Storm Warning" in html
+
+    def test_zone_alert_with_uncached_zone_draws_nothing(
+        self, client, radar_location, add_alert
+    ):
+        add_alert(
+            None,
+            event="Winter Storm Warning",
+            severity="Moderate",
+            affected_zones=json.dumps(["forecast/XXZ999"]),
+        )
         html = client.get(f"/radar/{radar_location['slug']}").text
         assert '<g class="radar-alert ' not in html
 

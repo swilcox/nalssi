@@ -17,10 +17,11 @@
          alt="" aria-hidden="true">
     {% endfor %}
     <svg class="radar-overlay" viewBox="0 0 100 100" aria-hidden="true">
-        {# Warning polygons sit under the rings and marker. Each is revealed
-           only on frames inside its effective..expires span (see show()). #}
+        {# Alert shapes sit under the rings and marker: zone outlines first,
+           storm polygons over them. Each is revealed only on frames inside
+           its effective..expires span (see show()). #}
         {% for overlay in loc.alert_overlays %}
-        <g class="radar-alert radar-alert-{{ overlay.severity }}"
+        <g class="radar-alert radar-alert-{{ overlay.severity }} radar-alert-{{ overlay.kind }}"
            data-effective="{{ overlay.effective }}" data-expires="{{ overlay.expires }}">
             <title>{{ overlay.event }}</title>
             {% for d in overlay.paths %}<path d="{{ d }}"/>{% endfor %}
