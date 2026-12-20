@@ -29,6 +29,16 @@ _SEVERITY_ORDER = ("unknown", "minor", "moderate", "severe", "extreme")
 # view, well below a pixel at any supported size.
 _PRECISION = 2
 
+# Minimum spacing between kept vertices, in viewBox units. Zone outlines carry
+# hundreds of vertices, many closer together than a pixel; at the default
+# 600 px image, 0.1 is 0.6 px, so dropping them changes nothing visible but
+# keeps a 50-zone advisory from bloating the page.
+_TOLERANCE = 0.1
+
+# Draw order by kind: area-wide zone outlines go underneath, storm polygons on
+# top, since a storm polygon is the more specific and more urgent shape.
+_KIND_ORDER = ("zone", "polygon")
+
 
 def _load(geometry: dict | str | None) -> dict | None:
     """Accept a GeoJSON dict or its serialized form (as stored in the DB)."""
@@ -70,7 +80,21 @@ def _project_ring(ring: Any, bbox: BBox) -> list[tuple[float, float]] | None:
         x, y = _to_web_mercator(lat, lon)
         # SVG y grows downward; map y grows north.
         points.append((100.0 * (x - min_x) / width, 100.0 * (max_y - y) / height))
+    points = _simplify(points)
     return points if len(points) >= 3 else None
+
+
+def _simplify(points: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    """Drop vertices closer than the tolerance to the last one kept."""
+    if not points:
+        return points
+    kept = [points[0]]
+    limit = _TOLERANCE * _TOLERANCE
+    for x, y in points[1:]:
+        last_x, last_y = kept[-1]
+        if (x - last_x) ** 2 + (y - last_y) ** 2 >= limit:
+            kept.append((x, y))
+    return kept
 
 
 def _intersects_view(points: list[tuple[float, float]]) -> bool:
@@ -134,42 +158,82 @@ def _severity_key(severity: str | None) -> str:
     return key if key in _SEVERITY_ORDER else "unknown"
 
 
+def zone_keys(alert: Any) -> list[str]:
+    """Read an alert's stored zone keys, tolerating null or malformed JSON."""
+    raw = getattr(alert, "affected_zones", None)
+    if not raw:
+        return []
+    try:
+        keys = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return []
+    if not isinstance(keys, list):
+        return []
+    return [k for k in keys if isinstance(k, str)]
+
+
+def _alert_paths(
+    alert: Any, bbox: BBox, zone_shapes: dict[str, str | None]
+) -> tuple[str, list[str]]:
+    """
+    Resolve an alert to (kind, paths).
+
+    The alert's own polygon wins when present. Otherwise each of its zones that
+    has a cached shape contributes its own path; zones are not merged, so
+    adjacent zones show their shared border, which coincides with the county
+    lines on the basemap anyway.
+    """
+    if alert.geometry:
+        return "polygon", geometry_to_svg_paths(alert.geometry, bbox)
+    paths: list[str] = []
+    for key in zone_keys(alert):
+        paths.extend(geometry_to_svg_paths(zone_shapes.get(key), bbox))
+    return "zone", paths
+
+
 def build_alert_overlays(
     alerts: Iterable[Any],
     bbox: BBox,
     window_start: datetime,
     window_end: datetime,
+    zone_shapes: dict[str, str | None] | None = None,
 ) -> list[dict]:
     """
     Build the overlays to draw over a radar loop.
 
-    An alert is included when it has geometry inside the view and its
+    An alert is included when it has a shape inside the view and its
     effective..expires span overlaps the loop's time window at all; the viewer
-    then shows it only on the frames inside that span.
+    then shows it only on the frames inside that span. The shape is the
+    alert's own polygon (storm-based warnings) or, failing that, the cached
+    boundaries of the zones it names (watches, advisories and the like).
 
     Args:
         alerts: Alert rows (anything with event, headline, severity, effective,
-            expires and geometry attributes)
+            expires, geometry and affected_zones attributes)
         bbox: EPSG:3857 bounding box of the view
         window_start: Time of the loop's first frame
         window_end: Time of the loop's last frame
+        zone_shapes: Zone key to GeoJSON string, for zone-based alerts
 
     Returns:
-        Overlay dicts, least severe first so the most severe paints on top.
+        Overlay dicts, zone outlines before storm polygons and least severe
+        first within each, so the most specific and severe paints on top.
     """
     start, end = _as_utc(window_start), _as_utc(window_end)
+    shapes = zone_shapes or {}
     overlays = []
     for alert in alerts:
-        if not alert.geometry or alert.effective is None or alert.expires is None:
+        if alert.effective is None or alert.expires is None:
             continue
         effective, expires = _as_utc(alert.effective), _as_utc(alert.expires)
         if effective > end or expires <= start:
             continue
-        paths = geometry_to_svg_paths(alert.geometry, bbox)
+        kind, paths = _alert_paths(alert, bbox, shapes)
         if not paths:
             continue
         overlays.append(
             {
+                "kind": kind,
                 "event": alert.event,
                 "headline": alert.headline,
                 "severity": _severity_key(alert.severity),
@@ -179,5 +243,10 @@ def build_alert_overlays(
             }
         )
 
-    overlays.sort(key=lambda o: _SEVERITY_ORDER.index(o["severity"]))
+    overlays.sort(
+        key=lambda o: (
+            _KIND_ORDER.index(o["kind"]),
+            _SEVERITY_ORDER.index(o["severity"]),
+        )
+    )
     return overlays

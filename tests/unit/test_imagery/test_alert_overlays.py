@@ -124,6 +124,7 @@ def _alert(**overrides):
         "effective": NOW - timedelta(minutes=30),
         "expires": NOW + timedelta(minutes=15),
         "geometry": json.dumps({"type": "Polygon", "coordinates": [_square(LON, LAT)]}),
+        "affected_zones": None,
     }
     fields.update(overrides)
     return SimpleNamespace(**fields)
@@ -180,3 +181,110 @@ class TestBuildAlertOverlays:
         ]
         order = [o["severity"] for o in build_alert_overlays(alerts, BBOX, *WINDOW)]
         assert order == ["unknown", "minor", "severe", "extreme"]
+
+
+@pytest.mark.unit
+class TestSimplification:
+    def test_points_closer_than_the_tolerance_are_dropped(self):
+        """
+        Zone outlines carry hundreds of vertices, many far closer together than
+        a pixel at the viewer's size. Dense runs collapse; the shape survives.
+        """
+        # 1000 vertices ~0.03 viewBox units apart: far denser than a pixel.
+        dense = [[LON - 0.02 + i * 0.00004, LAT] for i in range(1000)]
+        ring = [*dense, [LON + 0.2, LAT + 0.2], [LON - 0.2, LAT + 0.2], dense[0]]
+        [path] = geometry_to_svg_paths({"type": "Polygon", "coordinates": [ring]}, BBOX)
+        pts = _points(path)
+        assert len(pts) < 100
+        # The far corners are kept.
+        assert any(p[1] < 40 for p in pts)
+
+    def test_ring_collapsed_below_three_points_is_dropped(self):
+        tiny = _square(LON, LAT, 0.00001)
+        geometry = {"type": "Polygon", "coordinates": [tiny]}
+        assert geometry_to_svg_paths(geometry, BBOX) == []
+
+
+ZONE = {"type": "Polygon", "coordinates": [_square(LON, LAT, 0.3)]}
+
+
+@pytest.mark.unit
+class TestZoneOverlays:
+    """Zone-based alerts are drawn from cached zone shapes, as outlines."""
+
+    def _zone_alert(self, zones, **overrides):
+        fields = {
+            "id": "z",
+            "event": "Winter Storm Warning",
+            "severity": "Moderate",
+            "geometry": None,
+            "affected_zones": json.dumps(zones),
+        }
+        fields.update(overrides)
+        return _alert(**fields)
+
+    def test_zone_alert_is_drawn_from_its_zone_shapes(self):
+        shapes = {"forecast/MNZ060": json.dumps(ZONE)}
+        [overlay] = build_alert_overlays(
+            [self._zone_alert(["forecast/MNZ060"])], BBOX, *WINDOW, zone_shapes=shapes
+        )
+        assert overlay["kind"] == "zone"
+        assert overlay["event"] == "Winter Storm Warning"
+        assert len(overlay["paths"]) == 1
+
+    def test_each_zone_contributes_its_own_path(self):
+        shapes = {
+            "forecast/MNZ060": json.dumps(ZONE),
+            "forecast/MNZ061": json.dumps(
+                {"type": "Polygon", "coordinates": [_square(LON + 0.2, LAT)]}
+            ),
+        }
+        [overlay] = build_alert_overlays(
+            [self._zone_alert(["forecast/MNZ060", "forecast/MNZ061"])],
+            BBOX,
+            *WINDOW,
+            zone_shapes=shapes,
+        )
+        assert len(overlay["paths"]) == 2
+
+    def test_uncached_or_empty_zones_are_skipped(self):
+        shapes = {"forecast/MNZ060": None}
+        alert = self._zone_alert(["forecast/MNZ060", "forecast/MNZ999"])
+        assert build_alert_overlays([alert], BBOX, *WINDOW, zone_shapes=shapes) == []
+
+    def test_zone_alerts_need_shapes_to_draw(self):
+        assert (
+            build_alert_overlays([self._zone_alert(["forecast/MNZ060"])], BBOX, *WINDOW)
+            == []
+        )
+
+    def test_own_polygon_wins_over_zones(self):
+        alert = _alert(affected_zones=json.dumps(["forecast/MNZ060"]))
+        shapes = {"forecast/MNZ060": json.dumps(ZONE)}
+        [overlay] = build_alert_overlays([alert], BBOX, *WINDOW, zone_shapes=shapes)
+        assert overlay["kind"] == "polygon"
+
+    def test_malformed_zone_list_is_ignored(self):
+        alert = _alert(geometry=None, affected_zones="{not json")
+        assert (
+            build_alert_overlays(
+                [alert], BBOX, *WINDOW, zone_shapes={"x": json.dumps(ZONE)}
+            )
+            == []
+        )
+
+    def test_storm_polygons_draw_above_zone_outlines(self):
+        """
+        A minor storm polygon is more specific than an extreme area-wide
+        warning, and its faint fill must not sit under the zone outline.
+        """
+        alerts = [
+            _alert(id="p", severity="Minor"),
+            self._zone_alert(["forecast/MNZ060"], severity="Extreme"),
+        ]
+        shapes = {"forecast/MNZ060": json.dumps(ZONE)}
+        kinds = [
+            o["kind"]
+            for o in build_alert_overlays(alerts, BBOX, *WINDOW, zone_shapes=shapes)
+        ]
+        assert kinds == ["zone", "polygon"]

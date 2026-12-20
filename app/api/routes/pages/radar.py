@@ -8,6 +8,7 @@ loop each — and gives the detail view room to grow.
 """
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_db
@@ -16,7 +17,8 @@ from app.config import settings
 from app.models.alert import Alert
 from app.models.location import Location
 from app.models.radar_frame import RadarFrame
-from app.services.imagery.overlays import build_alert_overlays
+from app.models.zone_shape import ZoneShape
+from app.services.imagery.overlays import build_alert_overlays, zone_keys
 from app.services.imagery.radar import BASEMAP_LAYERS, bbox_for, source_for
 from app.templating import templates
 
@@ -70,6 +72,7 @@ def _alert_overlays(
     Only alerts that were still live at the first frame are loaded; anything
     older can't appear on any frame. The bounding box is the same one the
     imagery was requested with, so the polygons register with the radar.
+    Zone-based alerts bring along the cached shapes of the zones they name.
     """
     if not frames:
         return []
@@ -79,13 +82,22 @@ def _alert_overlays(
         db.query(Alert)
         .filter(
             Alert.location_id == location.id,
-            Alert.geometry.is_not(None),
+            or_(Alert.geometry.is_not(None), Alert.affected_zones.is_not(None)),
             Alert.expires > start,
         )
         .all()
     )
+
+    keys = {key for alert in alerts if not alert.geometry for key in zone_keys(alert)}
+    zone_shapes = {}
+    if keys:
+        zone_shapes = {
+            shape.zone_key: shape.geometry
+            for shape in db.query(ZoneShape).filter(ZoneShape.zone_key.in_(keys))
+        }
+
     bbox = bbox_for(location.latitude, location.longitude, settings.RADAR_VIEW_SPAN_KM)
-    return build_alert_overlays(alerts, bbox, start, end)
+    return build_alert_overlays(alerts, bbox, start, end, zone_shapes)
 
 
 def build_radar_summaries(db: Session) -> list[dict]:
