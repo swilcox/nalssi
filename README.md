@@ -201,7 +201,7 @@ Priority is determined in this order:
 | 3 | wind chill, freeze, frost, cold weather advisory, heat advisory, wind advisory, dense fog |
 | 4 | winter weather, special weather |
 
-**Watches:** All Watch events (e.g. `severe thunderstorm watch`, `hurricane watch`, `flood watch`) are mapped to priority **3**, with one exception: `tornado watch` is priority **2** due to its short lead time and life-safety risk. Because the matcher prefers the longest matching keyword, Watch events resolve to these Watch-specific entries rather than inheriting their Warning's priority.
+**Watches:** All Watch events (e.g. `tornado watch`, `severe thunderstorm watch`, `flood watch`) are mapped to priority **3**. Watches can last for hours, and kurokku-esp-server by default shows priorities 0–2 on every loop but 3 and above only every 15 minutes. Because the matcher prefers the longest matching keyword, Watch events resolve to these Watch-specific entries rather than inheriting their Warning's priority.
 
 **CAP severity fallback (when no keyword matches):**
 

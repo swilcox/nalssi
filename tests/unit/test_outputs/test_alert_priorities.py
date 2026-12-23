@@ -36,6 +36,17 @@ def test_bundled_file_loads_and_flattens():
     assert config.cap_fallback["unknown"] == 5
 
 
+def test_tornado_watch_is_gated_but_warning_is_not():
+    """
+    Watches last for hours, so they belong in tier 3, which clocks show only
+    periodically; the warning must stay at 0 so it always shows.
+    """
+    flat = load_alert_priorities().flatten()
+
+    assert flat["tornado watch"] == 3
+    assert flat["tornado"] == 0
+
+
 def test_flatten_lowercases_keywords(tmp_path: Path):
     path = _write_yaml(
         tmp_path,
