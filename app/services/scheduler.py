@@ -4,6 +4,9 @@ Scheduled task management using APScheduler.
 Manages periodic weather data collection for all enabled locations.
 """
 
+import threading
+from datetime import UTC, datetime, timedelta
+
 import structlog
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.interval import IntervalTrigger
@@ -18,7 +21,17 @@ logger = structlog.get_logger()
 class SchedulerService:
     """
     Manages scheduled weather collection tasks.
+
+    APScheduler plans runs by wall-clock time, so if the system clock jumps
+    backwards (e.g. NTP correcting a wrong clock after boot) the next run can
+    end up hours away and collection silently stops. A watchdog thread, which
+    waits on the monotonic clock and so isn't affected, detects and fixes that.
     """
+
+    WATCHDOG_INTERVAL_S: float = 30
+    # A healthy job is never due later than one interval from now; the margin
+    # ignores small clock adjustments.
+    STALL_MARGIN = timedelta(seconds=10)
 
     def __init__(self):
         """Initialize the scheduler service."""
@@ -32,6 +45,8 @@ class SchedulerService:
         )
         self.collector = get_collector()
         self.radar_collector = get_radar_collector()
+        self._watchdog: threading.Thread | None = None
+        self._watchdog_stop = threading.Event()
         logger.info("Scheduler service initialized")
 
     def start(self) -> None:
@@ -71,6 +86,11 @@ class SchedulerService:
             )
 
         self.scheduler.start()
+        self._watchdog_stop.clear()
+        self._watchdog = threading.Thread(
+            target=self._run_watchdog, name="scheduler-watchdog", daemon=True
+        )
+        self._watchdog.start()
         logger.info(
             "Scheduler started",
             weather_interval_seconds=settings.DEFAULT_COLLECTION_INTERVAL,
@@ -99,6 +119,37 @@ class SchedulerService:
             except Exception:
                 logger.exception("Initial radar collection failed")
 
+    def _run_watchdog(self) -> None:
+        """Check for stalled jobs periodically until shutdown."""
+        while not self._watchdog_stop.wait(self.WATCHDOG_INTERVAL_S):
+            try:
+                self.recover_stalled_jobs()
+            except Exception:
+                logger.exception("Scheduler watchdog check failed")
+
+    def recover_stalled_jobs(self) -> list[str]:
+        """
+        Run now any job scheduled further ahead than its interval allows.
+
+        Returns:
+            IDs of the jobs that were rescheduled
+        """
+        recovered = []
+        for job in self.scheduler.get_jobs():
+            if job.next_run_time is None:  # paused
+                continue
+            now = datetime.now(UTC)
+            if job.next_run_time <= now + job.trigger.interval + self.STALL_MARGIN:
+                continue
+            logger.warning(
+                "System clock moved backwards; running stalled job now",
+                job_id=job.id,
+                was_scheduled_for=job.next_run_time.isoformat(),
+            )
+            job.modify(next_run_time=now)
+            recovered.append(job.id)
+        return recovered
+
     def shutdown(self) -> None:
         """
         Shutdown the scheduler gracefully.
@@ -108,6 +159,9 @@ class SchedulerService:
             return
 
         logger.info("Shutting down scheduler")
+        self._watchdog_stop.set()
+        if self._watchdog:
+            self._watchdog.join(timeout=5)
         self.scheduler.shutdown(wait=True)
         logger.info("Scheduler shut down successfully")
 
