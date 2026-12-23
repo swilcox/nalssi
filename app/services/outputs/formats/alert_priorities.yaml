@@ -36,12 +36,12 @@ tiers:
     - winter storm
     - high wind
     - fire weather
-    - tornado watch
 
   # 3 — watches and advisories
   3:
     - excessive heat
     - extreme heat
+    - tornado watch
     - tsunami watch
     - storm surge watch
     - hurricane watch
